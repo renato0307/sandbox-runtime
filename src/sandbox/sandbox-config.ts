@@ -265,7 +265,9 @@ export const SandboxRuntimeConfigSchema = z.object({
         'Required when running on hosts whose Netlink stack rejects setting up loopback in a fresh netns ' +
         '(e.g. gVisor / runsc with network=sandbox), where bwrap fails with ' +
         '"bwrap: loopback: Failed RTM_NEWADDR" even though filesystem isolation would otherwise work fine. ' +
-        'Enabling this opens a potential data exfiltration vector. Only enable when needed.',
+        'The HTTP/SOCKS proxy bridges still run on a per-invocation 127.0.0.X loopback alias, so domain ' +
+        'allowlisting remains active for proxy-aware HTTP clients -- but raw sockets bypass the proxy ' +
+        'since there is no network namespace boundary. Only enable when needed.',
     ),
   ripgrep: RipgrepConfigSchema.optional().describe(
     'Custom ripgrep configuration (default: { command: "rg" })',

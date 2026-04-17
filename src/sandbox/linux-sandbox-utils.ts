@@ -3,6 +3,7 @@ import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import { randomBytes } from 'node:crypto'
 import * as fs from 'fs'
+import * as net from 'node:net'
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -616,21 +617,68 @@ function resolveApplySeccompPrefix(
 }
 
 /**
+ * Pick a free loopback alias in 127.0.0.2..127.0.0.254 for this invocation.
+ *
+ * Rationale: when enableWeakerNetworkIsolation is set, multiple concurrent
+ * sandboxes share one network namespace. Binding the in-sandbox socat
+ * listeners to 127.0.0.1:3128/1080 would collide across invocations. Linux
+ * treats every 127.0.0.0/8 address as loopback without requiring that the
+ * address be explicitly added to the interface, so we can pick a per-sandbox
+ * alias and keep the fixed 3128/1080 ports.
+ *
+ * Implementation: random pick with Node-side bind pre-check. The TOCTOU
+ * window between the probe and socat's actual bind is microseconds; true
+ * collisions would surface as ECONNREFUSED in the user command and are
+ * handled by the caller.
+ */
+async function pickLoopbackIp(): Promise<string> {
+  const MAX_ATTEMPTS = 10
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const lastOctet = 2 + Math.floor(Math.random() * 253) // 2..254
+    const ip = `127.0.0.${lastOctet}`
+    const httpOk = await probeBind(ip, 3128)
+    const socksOk = httpOk && (await probeBind(ip, 1080))
+    if (httpOk && socksOk) {
+      return ip
+    }
+  }
+  throw new Error(
+    `Failed to find a free loopback alias after ${MAX_ATTEMPTS} attempts`,
+  )
+}
+
+function probeBind(address: string, port: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const server = net.createServer()
+    server.once('error', () => {
+      server.close()
+      resolve(false)
+    })
+    server.listen(port, address, () => {
+      server.close(() => resolve(true))
+    })
+  })
+}
+
+/**
  * Build the command that runs inside the sandbox.
- * Sets up HTTP proxy on port 3128 and SOCKS proxy on port 1080
+ * Sets up HTTP proxy on port 3128 and SOCKS proxy on port 1080, bound to the
+ * per-invocation loopback alias so concurrent sandboxes in a shared network
+ * namespace don't collide.
  */
 function buildSandboxCommand(
   httpSocketPath: string,
   socksSocketPath: string,
   userCommand: string,
   applySeccompPrefix: string | undefined,
+  bindIp: string,
   shell?: string,
 ): string {
   // Default to bash for backward compatibility
   const shellPath = shell || 'bash'
   const socatCommands = [
-    `socat TCP-LISTEN:3128,fork,reuseaddr UNIX-CONNECT:${httpSocketPath} >/dev/null 2>&1 &`,
-    `socat TCP-LISTEN:1080,fork,reuseaddr UNIX-CONNECT:${socksSocketPath} >/dev/null 2>&1 &`,
+    `socat TCP-LISTEN:3128,bind=${bindIp},fork,reuseaddr UNIX-CONNECT:${httpSocketPath} >/dev/null 2>&1 &`,
+    `socat TCP-LISTEN:1080,bind=${bindIp},fork,reuseaddr UNIX-CONNECT:${socksSocketPath} >/dev/null 2>&1 &`,
     'trap "kill %1 %2 2>/dev/null; exit" EXIT',
   ]
 
@@ -1103,68 +1151,85 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== NETWORK RESTRICTIONS ==========
+    // Network namespace isolation. Skipped when enableWeakerNetworkIsolation
+    // is set -- the only part of srt's network layer that fails on hosts
+    // whose Netlink stack doesn't implement RTM_NEWADDR for loopback
+    // (e.g. gVisor / runsc with network=sandbox).
     if (needsNetworkRestriction && !enableWeakerNetworkIsolation) {
       // Always unshare network namespace to isolate network access
       // This removes all network interfaces, effectively blocking all network
       bwrapArgs.push('--unshare-net')
-
-      // If proxy sockets are provided, bind them into the sandbox to allow
-      // filtered network access through the proxy. If not provided, network
-      // is completely blocked (empty allowedDomains = block all)
-      if (httpSocketPath && socksSocketPath) {
-        // Verify socket files still exist before trying to bind them
-        if (!fs.existsSync(httpSocketPath)) {
-          throw new Error(
-            `Linux HTTP bridge socket does not exist: ${httpSocketPath}. ` +
-              'The bridge process may have died. Try reinitializing the sandbox.',
-          )
-        }
-        if (!fs.existsSync(socksSocketPath)) {
-          throw new Error(
-            `Linux SOCKS bridge socket does not exist: ${socksSocketPath}. ` +
-              'The bridge process may have died. Try reinitializing the sandbox.',
-          )
-        }
-
-        // Bind both sockets into the sandbox
-        bwrapArgs.push('--bind', httpSocketPath, httpSocketPath)
-        bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
-
-        // Add proxy environment variables
-        // HTTP_PROXY points to the socat listener inside the sandbox (port 3128)
-        // which forwards to the Unix socket that bridges to the host's proxy server
-        const proxyEnv = generateProxyEnvVars(
-          3128, // Internal HTTP listener port
-          1080, // Internal SOCKS listener port
-        )
-        bwrapArgs.push(
-          ...proxyEnv.flatMap((env: string) => {
-            const firstEq = env.indexOf('=')
-            const key = env.slice(0, firstEq)
-            const value = env.slice(firstEq + 1)
-            return ['--setenv', key, value]
-          }),
-        )
-
-        // Add host proxy port environment variables for debugging/transparency
-        // These show which host ports the Unix socket bridges connect to
-        if (httpProxyPort !== undefined) {
-          bwrapArgs.push(
-            '--setenv',
-            'CLAUDE_CODE_HOST_HTTP_PROXY_PORT',
-            String(httpProxyPort),
-          )
-        }
-        if (socksProxyPort !== undefined) {
-          bwrapArgs.push(
-            '--setenv',
-            'CLAUDE_CODE_HOST_SOCKS_PROXY_PORT',
-            String(socksProxyPort),
-          )
-        }
-      }
-      // If no sockets provided, network is completely blocked (--unshare-net without proxy)
     }
+
+    // Per-invocation loopback alias for socat listeners. Computed once here
+    // and reused by buildSandboxCommand below. When we're in the parent
+    // netns (enableWeakerNetworkIsolation), multiple sandboxes would collide
+    // on 127.0.0.1:3128/1080 -- the alias moves each sandbox to its own IP.
+    // When we have our own netns, 127.0.0.1 would work too, but picking a
+    // random alias costs nothing and keeps the code path uniform.
+    let bindIp: string | undefined
+
+    // Proxy bridging. Runs regardless of whether --unshare-net was applied:
+    // with a fresh netns the alias is trivially free; without one it's what
+    // prevents port collisions across concurrent sandboxes.
+    if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+      // Verify socket files still exist before trying to bind them
+      if (!fs.existsSync(httpSocketPath)) {
+        throw new Error(
+          `Linux HTTP bridge socket does not exist: ${httpSocketPath}. ` +
+            'The bridge process may have died. Try reinitializing the sandbox.',
+        )
+      }
+      if (!fs.existsSync(socksSocketPath)) {
+        throw new Error(
+          `Linux SOCKS bridge socket does not exist: ${socksSocketPath}. ` +
+            'The bridge process may have died. Try reinitializing the sandbox.',
+        )
+      }
+
+      bindIp = await pickLoopbackIp()
+
+      // Bind both sockets into the sandbox
+      bwrapArgs.push('--bind', httpSocketPath, httpSocketPath)
+      bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
+
+      // Add proxy environment variables. HTTP_PROXY points to the per-sandbox
+      // loopback alias where socat listens and forwards to the Unix socket
+      // that bridges to the host's proxy server.
+      const proxyEnv = generateProxyEnvVars(
+        3128, // Internal HTTP listener port
+        1080, // Internal SOCKS listener port
+        bindIp,
+      )
+      bwrapArgs.push(
+        ...proxyEnv.flatMap((env: string) => {
+          const firstEq = env.indexOf('=')
+          const key = env.slice(0, firstEq)
+          const value = env.slice(firstEq + 1)
+          return ['--setenv', key, value]
+        }),
+      )
+
+      // Add host proxy port environment variables for debugging/transparency
+      // These show which host ports the Unix socket bridges connect to
+      if (httpProxyPort !== undefined) {
+        bwrapArgs.push(
+          '--setenv',
+          'CLAUDE_CODE_HOST_HTTP_PROXY_PORT',
+          String(httpProxyPort),
+        )
+      }
+      if (socksProxyPort !== undefined) {
+        bwrapArgs.push(
+          '--setenv',
+          'CLAUDE_CODE_HOST_SOCKS_PROXY_PORT',
+          String(socksProxyPort),
+        )
+      }
+    }
+    // If no sockets provided and --unshare-net was applied, network is
+    // completely blocked. If no sockets and no --unshare-net, the sandbox
+    // shares the parent netns with no filtering -- explicit opt-out.
 
     // ========== FILESYSTEM RESTRICTIONS ==========
     const fsArgs = await generateFilesystemArgs(
@@ -1222,19 +1287,18 @@ export async function wrapCommandWithSandboxLinux(
     // With network restrictions, route the command through buildSandboxCommand
     // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
     // directly if we have a binary.
-    // When enableWeakerNetworkIsolation is set we keep the host network namespace,
-    // so the socat proxy bridges aren't needed (and weren't bound into the sandbox).
     if (
       needsNetworkRestriction &&
-      !enableWeakerNetworkIsolation &&
       httpSocketPath &&
-      socksSocketPath
+      socksSocketPath &&
+      bindIp
     ) {
       const sandboxCommand = buildSandboxCommand(
         httpSocketPath,
         socksSocketPath,
         command,
         applySeccompPrefix,
+        bindIp,
         shell,
       )
       bwrapArgs.push(sandboxCommand)

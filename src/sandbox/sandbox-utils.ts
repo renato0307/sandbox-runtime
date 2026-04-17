@@ -299,6 +299,7 @@ export function getDefaultWritePaths(): string[] {
 export function generateProxyEnvVars(
   httpProxyPort?: number,
   socksProxyPort?: number,
+  proxyHost: string = 'localhost',
 ): string[] {
   // Respect CLAUDE_TMPDIR if set, otherwise default to /tmp/claude
   const tmpdir = process.env.CLAUDE_TMPDIR || '/tmp/claude'
@@ -325,37 +326,37 @@ export function generateProxyEnvVars(
   envVars.push(`no_proxy=${noProxyAddresses}`)
 
   if (httpProxyPort) {
-    envVars.push(`HTTP_PROXY=http://localhost:${httpProxyPort}`)
-    envVars.push(`HTTPS_PROXY=http://localhost:${httpProxyPort}`)
+    envVars.push(`HTTP_PROXY=http://${proxyHost}:${httpProxyPort}`)
+    envVars.push(`HTTPS_PROXY=http://${proxyHost}:${httpProxyPort}`)
     // Lowercase versions for compatibility with some tools
-    envVars.push(`http_proxy=http://localhost:${httpProxyPort}`)
-    envVars.push(`https_proxy=http://localhost:${httpProxyPort}`)
+    envVars.push(`http_proxy=http://${proxyHost}:${httpProxyPort}`)
+    envVars.push(`https_proxy=http://${proxyHost}:${httpProxyPort}`)
   }
 
   if (socksProxyPort) {
     // Use socks5h:// for proper DNS resolution through proxy
-    envVars.push(`ALL_PROXY=socks5h://localhost:${socksProxyPort}`)
-    envVars.push(`all_proxy=socks5h://localhost:${socksProxyPort}`)
+    envVars.push(`ALL_PROXY=socks5h://${proxyHost}:${socksProxyPort}`)
+    envVars.push(`all_proxy=socks5h://${proxyHost}:${socksProxyPort}`)
 
     // Configure Git to use SSH through the proxy so DNS resolution happens outside the sandbox
     const platform = getPlatform()
     if (platform === 'macos') {
       // macOS: use BSD nc SOCKS5 proxy support (-X 5 -x)
       envVars.push(
-        `GIT_SSH_COMMAND=ssh -o ProxyCommand='nc -X 5 -x localhost:${socksProxyPort} %h %p'`,
+        `GIT_SSH_COMMAND=ssh -o ProxyCommand='nc -X 5 -x ${proxyHost}:${socksProxyPort} %h %p'`,
       )
     } else if (platform === 'linux' && httpProxyPort) {
       // Linux: use socat HTTP CONNECT via the HTTP proxy bridge.
       // socat is already a required Linux sandbox dependency, and PROXY: is
       // portable across all socat versions (unlike SOCKS5-CONNECT which needs >= 1.8.0).
       envVars.push(
-        `GIT_SSH_COMMAND=ssh -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyport=${httpProxyPort}'`,
+        `GIT_SSH_COMMAND=ssh -o ProxyCommand='socat - PROXY:${proxyHost}:%h:%p,proxyport=${httpProxyPort}'`,
       )
     }
 
     // FTP proxy support (use socks5h for DNS resolution through proxy)
-    envVars.push(`FTP_PROXY=socks5h://localhost:${socksProxyPort}`)
-    envVars.push(`ftp_proxy=socks5h://localhost:${socksProxyPort}`)
+    envVars.push(`FTP_PROXY=socks5h://${proxyHost}:${socksProxyPort}`)
+    envVars.push(`ftp_proxy=socks5h://${proxyHost}:${socksProxyPort}`)
 
     // rsync proxy support
     envVars.push(`RSYNC_PROXY=localhost:${socksProxyPort}`)

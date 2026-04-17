@@ -462,6 +462,128 @@ describe('restriction pattern semantics', () => {
         expect(result).toContain('HTTPS_PROXY')
       },
     )
+
+    it.if(isLinux)(
+      'enableWeakerNetworkIsolation skips --unshare-net but keeps proxy bridges on a 127.0.0.X alias',
+      async () => {
+        const fs = await import('fs')
+        const os = await import('os')
+        const path = await import('path')
+        const tmpDir = os.tmpdir()
+        const httpSocket = path.join(
+          tmpDir,
+          `test-http-wni-${Date.now()}-${Math.random()}.sock`,
+        )
+        const socksSocket = path.join(
+          tmpDir,
+          `test-socks-wni-${Date.now()}-${Math.random()}.sock`,
+        )
+        fs.writeFileSync(httpSocket, '')
+        fs.writeFileSync(socksSocket, '')
+
+        try {
+          const result = await wrapCommandWithSandboxLinux({
+            command,
+            needsNetworkRestriction: true,
+            httpSocketPath: httpSocket,
+            socksSocketPath: socksSocket,
+            httpProxyPort: 3128,
+            socksProxyPort: 1080,
+            enableWeakerNetworkIsolation: true,
+            readConfig: { denyOnly: [] },
+            writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+          })
+
+          expect(result).toContain('bwrap')
+          // Netns isolation is off (the whole point of the flag)
+          expect(result).not.toContain('--unshare-net')
+          // Proxy bridges are still wired in
+          expect(result).toContain(httpSocket)
+          expect(result).toContain(socksSocket)
+          expect(result).toContain('HTTP_PROXY')
+          // And they're on a per-invocation 127.0.0.X alias, not bare 127.0.0.1
+          const aliasMatch = result.match(
+            /HTTP_PROXY=http:\/\/(127\.0\.0\.\d+):3128/,
+          )
+          expect(aliasMatch).not.toBeNull()
+          const alias = aliasMatch![1]
+          const lastOctet = parseInt(alias.split('.')[3], 10)
+          expect(lastOctet).toBeGreaterThanOrEqual(2)
+          expect(lastOctet).toBeLessThanOrEqual(254)
+          // socat listeners use the same alias
+          expect(result).toContain(`bind=${alias}`)
+        } finally {
+          fs.unlinkSync(httpSocket)
+          fs.unlinkSync(socksSocket)
+        }
+      },
+    )
+
+    it.if(isLinux)(
+      'concurrent wrapCommandWithSandboxLinux calls get distinct loopback aliases',
+      async () => {
+        const fs = await import('fs')
+        const os = await import('os')
+        const path = await import('path')
+        const tmpDir = os.tmpdir()
+
+        const makeSockets = (tag: string) => {
+          const http = path.join(tmpDir, `test-http-${tag}.sock`)
+          const socks = path.join(tmpDir, `test-socks-${tag}.sock`)
+          fs.writeFileSync(http, '')
+          fs.writeFileSync(socks, '')
+          return { http, socks }
+        }
+
+        const a = makeSockets(`a-${Date.now()}-${Math.random()}`)
+        const b = makeSockets(`b-${Date.now()}-${Math.random()}`)
+
+        try {
+          const [resultA, resultB] = await Promise.all([
+            wrapCommandWithSandboxLinux({
+              command,
+              needsNetworkRestriction: true,
+              httpSocketPath: a.http,
+              socksSocketPath: a.socks,
+              httpProxyPort: 3128,
+              socksProxyPort: 1080,
+              enableWeakerNetworkIsolation: true,
+              readConfig: { denyOnly: [] },
+              writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+            }),
+            wrapCommandWithSandboxLinux({
+              command,
+              needsNetworkRestriction: true,
+              httpSocketPath: b.http,
+              socksSocketPath: b.socks,
+              httpProxyPort: 3128,
+              socksProxyPort: 1080,
+              enableWeakerNetworkIsolation: true,
+              readConfig: { denyOnly: [] },
+              writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+            }),
+          ])
+
+          const extract = (r: string) =>
+            r.match(/HTTP_PROXY=http:\/\/(127\.0\.0\.\d+):3128/)![1]
+          const aliasA = extract(resultA)
+          const aliasB = extract(resultB)
+
+          // With 253 possible aliases the chance of randomly picking the same
+          // one is ~0.4%, and pickLoopbackIp's bind pre-check should ensure
+          // the second call rolls again if the first is still held.
+          expect(aliasA).not.toBe(aliasB)
+        } finally {
+          for (const s of [a.http, a.socks, b.http, b.socks]) {
+            try {
+              fs.unlinkSync(s)
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      },
+    )
   })
 })
 
