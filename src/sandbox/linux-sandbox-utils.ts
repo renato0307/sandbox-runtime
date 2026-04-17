@@ -42,6 +42,14 @@ export interface LinuxSandboxParams {
   readConfig?: FsReadRestrictionConfig
   writeConfig?: FsWriteRestrictionConfig
   enableWeakerNestedSandbox?: boolean
+  /**
+   * Skip --unshare-net so the sandbox stays in the parent network namespace.
+   * Required when running on hosts whose Netlink stack rejects setting up
+   * loopback in a fresh netns (e.g. gVisor's user-space netstack), where
+   * bwrap fails with `bwrap: loopback: Failed RTM_NEWADDR` even though
+   * filesystem isolation would otherwise work fine.
+   */
+  enableWeakerNetworkIsolation?: boolean
   allowAllUnixSockets?: boolean
   binShell?: string
   ripgrepConfig?: { command: string; args?: string[] }
@@ -1031,6 +1039,7 @@ export async function wrapCommandWithSandboxLinux(
     readConfig,
     writeConfig,
     enableWeakerNestedSandbox,
+    enableWeakerNetworkIsolation,
     allowAllUnixSockets,
     binShell,
     ripgrepConfig = { command: 'rg' },
@@ -1094,7 +1103,7 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== NETWORK RESTRICTIONS ==========
-    if (needsNetworkRestriction) {
+    if (needsNetworkRestriction && !enableWeakerNetworkIsolation) {
       // Always unshare network namespace to isolate network access
       // This removes all network interfaces, effectively blocking all network
       bwrapArgs.push('--unshare-net')
@@ -1213,7 +1222,14 @@ export async function wrapCommandWithSandboxLinux(
     // With network restrictions, route the command through buildSandboxCommand
     // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
     // directly if we have a binary.
-    if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+    // When enableWeakerNetworkIsolation is set we keep the host network namespace,
+    // so the socat proxy bridges aren't needed (and weren't bound into the sandbox).
+    if (
+      needsNetworkRestriction &&
+      !enableWeakerNetworkIsolation &&
+      httpSocketPath &&
+      socksSocketPath
+    ) {
       const sandboxCommand = buildSandboxCommand(
         httpSocketPath,
         socksSocketPath,

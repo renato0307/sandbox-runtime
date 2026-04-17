@@ -702,6 +702,7 @@ async function wrapWithSandbox(
         readConfig,
         writeConfig,
         enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
+        enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
         allowAllUnixSockets: getAllowAllUnixSockets(),
         binShell,
         ripgrepConfig: getRipgrepConfig(),

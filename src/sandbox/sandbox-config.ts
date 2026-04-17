@@ -258,10 +258,14 @@ export const SandboxRuntimeConfigSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'Enable weaker network isolation to allow access to com.apple.trustd.agent (macOS only). ' +
-        'This is needed for Go programs (gh, gcloud, terraform, kubectl, etc.) to verify TLS certificates ' +
-        'when using httpProxyPort with a MITM proxy and custom CA. Enabling this opens a potential data ' +
-        'exfiltration vector through the trustd service. Only enable if you need Go TLS verification.',
+      'Enable weaker network isolation. ' +
+        'macOS: allow access to com.apple.trustd.agent so Go programs (gh, gcloud, terraform, kubectl, etc.) ' +
+        'can verify TLS certificates when using httpProxyPort with a MITM proxy and custom CA. ' +
+        'Linux: skip --unshare-net so the sandbox stays in the parent network namespace. ' +
+        'Required when running on hosts whose Netlink stack rejects setting up loopback in a fresh netns ' +
+        '(e.g. gVisor / runsc with network=sandbox), where bwrap fails with ' +
+        '"bwrap: loopback: Failed RTM_NEWADDR" even though filesystem isolation would otherwise work fine. ' +
+        'Enabling this opens a potential data exfiltration vector. Only enable when needed.',
     ),
   ripgrep: RipgrepConfigSchema.optional().describe(
     'Custom ripgrep configuration (default: { command: "rg" })',
